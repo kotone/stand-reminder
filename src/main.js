@@ -22,8 +22,9 @@ document.addEventListener('DOMContentLoaded', async () => {
         appWindow.startDragging();
     });
 
-    // 所有可用主题列表（与 alert.js 保持同步）
-    const ALL_THEMES = ['zen', 'cyber', 'night', 'pulse', 'bloom', 'warp', 'crystal', 'swirl'];
+    // 随机模式只从设置页中仍可选的主题里抽取。
+    const ALL_THEMES = Array.from(bgStyleSelect?.options ?? [{ value: 'zen' }], option => option.value)
+        .filter(value => value !== 'random');
 
     // 将随机主题解析权集中在此单一窗口：每次提醒启动或主题变更时
     // 重新决定本轮要展示的具体主题，写入 resolvedBgStyle 供 alert.js 只读。
@@ -39,7 +40,11 @@ document.addEventListener('DOMContentLoaded', async () => {
     // Load saved settings
     const savedInterval = localStorage.getItem('interval') || 45;
     const savedRunning = localStorage.getItem('isRunning');
-    const savedBgStyle = localStorage.getItem('bgStyle') || 'zen';
+    let savedBgStyle = localStorage.getItem('bgStyle') || 'zen';
+    if (savedBgStyle !== 'random' && !ALL_THEMES.includes(savedBgStyle)) {
+        savedBgStyle = 'zen';
+        localStorage.setItem('bgStyle', savedBgStyle);
+    }
     // First launch: savedRunning is null, default to false
     const isRunning = savedRunning === 'true';
     
