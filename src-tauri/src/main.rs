@@ -12,6 +12,9 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::{sleep_until, Instant};
 
 #[cfg(windows)]
+mod session;
+
+#[cfg(windows)]
 use windows::Win32::System::StationsAndDesktops::{OpenInputDesktop, CloseDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_ACCESS_FLAGS};
 #[cfg(windows)]
 use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, MONITORINFO, HDC, HMONITOR};
@@ -85,6 +88,7 @@ enum ReminderCommand {
     // Tray actions reuse the most recent interval.
     Start { minutes: Option<u64> },
     Stop,
+    SessionLocked(bool),
     AlertReady(String),
     GetNextTime(oneshot::Sender<Option<u64>>),
 }
@@ -119,34 +123,36 @@ fn update_tray(app_handle: &tauri::AppHandle, running: bool, alert_shown: bool) 
 async fn run_reminders(
     app_handle: tauri::AppHandle,
     mut commands: mpsc::UnboundedReceiver<ReminderCommand>,
+    notifications: bool,
 ) {
     // One task owns both the countdown and every alert window operation.
     let mut run: Option<ReminderRun> = None;
     let mut run_id = 0;
     let mut minutes = 45u64;
     let mut next_timestamp = None;
+    let mut locked = is_locked();
 
     loop {
-        let command = if let Some(active) = run.as_mut() {
+        let command = if let Some(active) = run.as_mut().filter(|_| !locked || !notifications) {
             tokio::select! {
                 biased;
                 command = commands.recv() => command,
                 _ = sleep_until(active.tick_at) => {
-                    let target = minutes.saturating_mul(60);
-                    if is_locked() {
-                        active.elapsed = 0;
-                        next_timestamp = Some(now_secs().saturating_add(target));
-                    } else if !active.alert_shown {
-                        active.elapsed += 1;
-                        if active.elapsed >= target {
-                            create_alerts(&app_handle, active.id);
-                            active.alert_shown = true;
-                            next_timestamp = None;
-                            update_tray(&app_handle, true, true);
-                        }
-                    }
                     active.tick_at = Instant::now() + TICK_INTERVAL;
-                    continue;
+                    if !notifications && is_locked() != locked {
+                        Some(ReminderCommand::SessionLocked(!locked))
+                    } else {
+                        if !locked && !active.alert_shown {
+                            active.elapsed += 1;
+                            if active.elapsed >= minutes.saturating_mul(60) {
+                                create_alerts(&app_handle, active.id);
+                                active.alert_shown = true;
+                                next_timestamp = None;
+                                update_tray(&app_handle, true, true);
+                            }
+                        }
+                        continue;
+                    }
                 }
             }
         } else {
@@ -164,12 +170,33 @@ async fn run_reminders(
                     alert_shown: false,
                     tick_at: Instant::now() + TICK_INTERVAL,
                 });
-                next_timestamp = Some(now_secs().saturating_add(minutes.saturating_mul(60)));
+                next_timestamp = (!locked).then(|| now_secs().saturating_add(minutes.saturating_mul(60)));
                 update_tray(&app_handle, true, false);
                 let _ = app_handle.emit_all(
                     "reminder-started",
                     serde_json::json!({ "minutes": minutes, "fromTray": new_minutes.is_none() }),
                 );
+            }
+            Some(ReminderCommand::SessionLocked(value)) => {
+                if locked == value {
+                    continue;
+                }
+                locked = value;
+                let Some(active) = run.as_mut() else { continue };
+                if locked {
+                    // Invalidate any pending AlertReady from the previous round.
+                    run_id += 1;
+                    active.id = run_id;
+                    active.elapsed = 0;
+                    active.alert_shown = false;
+                    next_timestamp = None;
+                    close_alerts(&app_handle);
+                    update_tray(&app_handle, true, false);
+                } else {
+                    active.tick_at = Instant::now() + TICK_INTERVAL;
+                    next_timestamp = Some(now_secs().saturating_add(minutes.saturating_mul(60)));
+                }
+                let _ = app_handle.emit_all("reminder-time-changed", ());
             }
             Some(ReminderCommand::Stop) => {
                 run = None;
@@ -364,7 +391,13 @@ fn main() {
             get_next_reminder_time
         ])
         .setup(move |app| {
-            tauri::async_runtime::spawn(run_reminders(app.handle(), receiver));
+            #[cfg(windows)]
+            let notifications = app.get_window("main").map_or(false, |window| {
+                session::register(&window, app.state::<ReminderCommands>().sender.clone())
+            });
+            #[cfg(not(windows))]
+            let notifications = false;
+            tauri::async_runtime::spawn(run_reminders(app.handle(), receiver, notifications));
             // Initially show settings window
             show_settings(app.handle());
             Ok(())

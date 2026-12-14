@@ -77,7 +77,8 @@ document.addEventListener('DOMContentLoaded', async () => {
         updateStatusText();
     });
 
-    await Promise.all([stoppedListener, startedListener]);
+    const timeListener = listen('reminder-time-changed', updateStatusText);
+    await Promise.all([stoppedListener, startedListener, timeListener]);
 
     closeBtn.addEventListener('click', async () => {
         await appWindow.hide(); // Hide to tray
