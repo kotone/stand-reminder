@@ -125,23 +125,13 @@ body {
     display: block;
 }
 
-/* Animated Logo */
 .app-logo {
+    display: block;
     width: 58px;
     height: 58px;
     margin: 0 auto 12px auto;
-    filter: drop-shadow(0 4px 12px rgba(139, 92, 246, 0.3));
+    filter: drop-shadow(0 4px 12px rgba(0, 87, 230, 0.3));
     -webkit-app-region: no-drag;
-}
-
-.logo-ring {
-    animation: rotate-logo-ring 14s linear infinite;
-    transform-origin: 50px 50px;
-}
-
-@keyframes rotate-logo-ring {
-    0% { transform: rotate(0deg); }
-    100% { transform: rotate(360deg); }
 }
 
 h1 {
