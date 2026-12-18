@@ -250,7 +250,7 @@ async fn run_reminders(
                         continue;
                     }
                     if let Some(window) = app_handle.get_window(&label) {
-                        if !low_commit_headroom() && click_through(&window) && window.show().is_ok() {
+                        if click_through(&window) && window.show().is_ok() {
                             continue;
                         }
                     }
@@ -322,32 +322,6 @@ fn alert_prefix(run_id: u64) -> String {
 }
 
 #[cfg(windows)]
-fn low_commit_headroom() -> bool {
-    use windows::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
-    let mut info = PERFORMANCE_INFORMATION::default();
-    let size = std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32;
-    if unsafe { GetPerformanceInfo(&mut info, size) }.is_err() {
-        return true;
-    }
-    below_commit_reserve(info.CommitLimit, info.CommitTotal, info.PageSize)
-}
-
-#[cfg(any(windows, test))]
-fn below_commit_reserve(limit: usize, used: usize, page_size: usize) -> bool {
-    if limit == 0 || page_size == 0 {
-        return true;
-    }
-    // Keep up to 2 GiB free for other processes, capped at 10% on small systems.
-    let reserve = (limit / 10).min(2 * 1024 * 1024 * 1024 / page_size);
-    limit.saturating_sub(used) < reserve
-}
-
-#[cfg(not(windows))]
-fn low_commit_headroom() -> bool {
-    false
-}
-
-#[cfg(windows)]
 fn click_through(window: &tauri::Window) -> bool {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongW, GWL_EXSTYLE};
@@ -381,16 +355,6 @@ mod tests {
         assert_eq!(restarted.next_timestamp, Some(1234));
     }
 
-    #[test]
-    fn reserve_is_capped_and_handles_exhaustion() {
-        let gib = 1024 * 1024 * 1024 / 4096;
-        assert!(!below_commit_reserve(45 * gib, 43 * gib, 4096));
-        assert!(below_commit_reserve(45 * gib, 43 * gib + 1, 4096));
-        assert!(!below_commit_reserve(8 * gib, 7 * gib, 4096));
-        assert!(below_commit_reserve(8 * gib, 9 * gib, 4096));
-        assert!(below_commit_reserve(0, 0, 0));
-    }
-
     #[cfg(windows)]
     #[test]
     fn require_both_click_through_flags() {
@@ -408,9 +372,6 @@ fn click_through(_: &tauri::Window) -> bool {
 }
 
 fn overlays_safe(app: &tauri::AppHandle, run_id: u64) -> bool {
-    if low_commit_headroom() {
-        return false;
-    }
     let prefix = alert_prefix(run_id);
     let mut found = false;
     for (label, window) in app.windows() {
@@ -430,9 +391,6 @@ fn create_alerts(app_handle: &tauri::AppHandle, run_id: u64) -> bool {
     if let Some(main_window) = app_handle.get_window("main") {
         if let Ok(monitors) = main_window.available_monitors() {
             for (idx, monitor) in monitors.iter().enumerate() {
-                if low_commit_headroom() {
-                    return false;
-                }
                 let label = format!("{}{}", prefix, idx);
                 let pos = monitor.position();
                 let size = monitor.size();
