@@ -120,9 +120,12 @@ document.addEventListener('DOMContentLoaded', async () => {
             if (nextReminderEl) nextReminderEl.style.display = 'block';
             
             try {
-                const nextTimestamp = await invoke('get_next_reminder_time');
+                const { next_timestamp: nextTimestamp, pending } = await invoke('get_reminder_status');
                 if (request !== statusRequest) return;
-                if (nextTimestamp && nextReminderEl) {
+                if (pending) {
+                    statusText.textContent = '正在提醒';
+                    if (nextReminderEl) nextReminderEl.textContent = '右键托盘图标，选择“下一次”重新计时';
+                } else if (nextTimestamp && nextReminderEl) {
                     const nextTime = new Date(nextTimestamp * 1000);
                     const hours = String(nextTime.getHours()).padStart(2, '0');
                     const mins = String(nextTime.getMinutes()).padStart(2, '0');

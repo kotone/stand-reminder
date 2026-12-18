@@ -13,6 +13,8 @@ use tokio::time::{sleep_until, Instant};
 
 #[cfg(windows)]
 mod session;
+#[cfg(windows)]
+mod compact;
 
 #[cfg(windows)]
 use windows::Win32::System::StationsAndDesktops::{OpenInputDesktop, CloseDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_ACCESS_FLAGS};
@@ -88,20 +90,42 @@ enum ReminderCommand {
     // Tray actions reuse the most recent interval.
     Start { minutes: Option<u64> },
     Stop,
-    NotifyInstead,
+    ShowCompact,
     SessionLocked(bool),
     AlertReady(String),
-    GetNextTime(oneshot::Sender<Option<u64>>),
+    GetStatus(oneshot::Sender<ReminderStatus>),
 }
 
 struct ReminderCommands {
     sender: mpsc::UnboundedSender<ReminderCommand>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Phase {
+    Counting(Option<u64>),
+    Overlay,
+    Compact,
+}
+
+#[derive(serde::Serialize)]
+struct ReminderStatus {
+    next_timestamp: Option<u64>,
+    pending: bool,
+}
+
+impl Phase {
+    fn status(self) -> ReminderStatus {
+        match self {
+            Self::Counting(next_timestamp) => ReminderStatus { next_timestamp, pending: false },
+            Self::Overlay | Self::Compact => ReminderStatus { next_timestamp: None, pending: true },
+        }
+    }
+}
+
 struct ReminderRun {
     id: u64,
     elapsed: u64,
-    alert_shown: bool,
+    phase: Phase,
     tick_at: Instant,
 }
 
@@ -130,11 +154,12 @@ async fn run_reminders(
     let mut run: Option<ReminderRun> = None;
     let mut run_id = 0;
     let mut minutes = 45u64;
-    let mut next_timestamp = None;
     let mut locked = is_locked();
 
     loop {
-        let command = if let Some(active) = run.as_mut().filter(|_| !locked || !notifications) {
+        let command = if let Some(active) = run.as_mut().filter(|active| {
+            !notifications || (!locked && active.phase != Phase::Compact)
+        }) {
             tokio::select! {
                 biased;
                 command = commands.recv() => command,
@@ -143,10 +168,10 @@ async fn run_reminders(
                     if !notifications && is_locked() != locked {
                         Some(ReminderCommand::SessionLocked(!locked))
                     } else {
-                        if locked {
+                        if locked || active.phase == Phase::Compact {
                             continue;
                         }
-                        if active.alert_shown {
+                        if active.phase == Phase::Overlay {
                             if overlays_safe(&app_handle, active.id) {
                                 continue;
                             }
@@ -156,13 +181,13 @@ async fn run_reminders(
                                 continue;
                             }
                             if create_alerts(&app_handle, active.id) {
-                                active.alert_shown = true;
-                                next_timestamp = None;
+                                active.phase = Phase::Overlay;
                                 update_tray(&app_handle, true, true);
+                                let _ = app_handle.emit_all("reminder-time-changed", ());
                                 continue;
                             }
                         }
-                        Some(ReminderCommand::NotifyInstead)
+                        Some(ReminderCommand::ShowCompact)
                     }
                 }
             }
@@ -178,10 +203,9 @@ async fn run_reminders(
                 run = Some(ReminderRun {
                     id: run_id,
                     elapsed: 0,
-                    alert_shown: false,
+                    phase: Phase::Counting((!locked).then(|| now_secs().saturating_add(minutes.saturating_mul(60)))),
                     tick_at: Instant::now() + TICK_INTERVAL,
                 });
-                next_timestamp = (!locked).then(|| now_secs().saturating_add(minutes.saturating_mul(60)));
                 update_tray(&app_handle, true, false);
                 let _ = app_handle.emit_all(
                     "reminder-started",
@@ -199,31 +223,30 @@ async fn run_reminders(
                     run_id += 1;
                     active.id = run_id;
                     active.elapsed = 0;
-                    active.alert_shown = false;
-                    next_timestamp = None;
+                    active.phase = Phase::Counting(None);
                     close_alerts(&app_handle);
                     update_tray(&app_handle, true, false);
                 } else {
                     active.tick_at = Instant::now() + TICK_INTERVAL;
-                    next_timestamp = Some(now_secs().saturating_add(minutes.saturating_mul(60)));
+                    active.phase = Phase::Counting(Some(now_secs().saturating_add(minutes.saturating_mul(60))));
                 }
                 let _ = app_handle.emit_all("reminder-time-changed", ());
             }
             Some(ReminderCommand::Stop) => {
                 run = None;
-                next_timestamp = None;
                 close_alerts(&app_handle);
                 update_tray(&app_handle, false, false);
                 let _ = app_handle.emit_all("reminder-stopped", ());
             }
-            Some(ReminderCommand::GetNextTime(reply)) => {
-                let _ = reply.send(next_timestamp);
+            Some(ReminderCommand::GetStatus(reply)) => {
+                let phase = run.as_ref().map_or(Phase::Counting(None), |active| active.phase);
+                let _ = reply.send(phase.status());
             }
-            Some(action @ (ReminderCommand::AlertReady(_) | ReminderCommand::NotifyInstead)) => {
+            Some(action @ (ReminderCommand::AlertReady(_) | ReminderCommand::ShowCompact)) => {
                 let Some(active) = run.as_mut() else { continue };
                 if let ReminderCommand::AlertReady(label) = action {
                     // A closing WebView may still deliver a readiness message.
-                    if !active.alert_shown || !label.starts_with(&alert_prefix(active.id)) {
+                    if active.phase != Phase::Overlay || !label.starts_with(&alert_prefix(active.id)) {
                         continue;
                     }
                     if let Some(window) = app_handle.get_window(&label) {
@@ -233,27 +256,12 @@ async fn run_reminders(
                     }
                 }
 
+                // Switching presentation must not acknowledge the reminder.
+                active.phase = Phase::Compact;
                 close_alerts(&app_handle);
-                // A notification has no "next" action. Start a fresh interval
-                // and reject late readiness messages from the closed windows.
-                run_id += 1;
-                active.id = run_id;
-                active.alert_shown = false;
-                active.elapsed = 0;
-                active.tick_at = Instant::now() + TICK_INTERVAL;
-                next_timestamp = Some(now_secs().saturating_add(minutes.saturating_mul(60)));
-                update_tray(&app_handle, true, false);
+                show_compact(&app_handle);
+                update_tray(&app_handle, true, true);
                 let _ = app_handle.emit_all("reminder-time-changed", ());
-                let identifier = app_handle.config().tauri.bundle.identifier.clone();
-                tauri::async_runtime::spawn_blocking(move || {
-                    if let Err(err) = tauri::api::notification::Notification::new(&identifier)
-                        .title("站立提醒")
-                        .body("该站起来活动一下啦")
-                        .show()
-                    {
-                        eprintln!("无法发送站立提醒：{err}");
-                    }
-                });
             }
             None => break,
         }
@@ -361,6 +369,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn switching_to_compact_keeps_reminder_pending_without_a_deadline() {
+        for phase in [Phase::Overlay, Phase::Compact] {
+            let status = phase.status();
+            assert!(status.pending);
+            assert_eq!(status.next_timestamp, None);
+        }
+        assert!(!Phase::Counting(None).status().pending);
+        let restarted = Phase::Counting(Some(1234)).status();
+        assert!(!restarted.pending);
+        assert_eq!(restarted.next_timestamp, Some(1234));
+    }
+
+    #[test]
     fn reserve_is_capped_and_handles_exhaustion() {
         let gib = 1024 * 1024 * 1024 / 4096;
         assert!(!below_commit_reserve(45 * gib, 43 * gib, 4096));
@@ -454,7 +475,43 @@ fn create_alerts(app_handle: &tauri::AppHandle, run_id: u64) -> bool {
     created
 }
 
+fn show_compact(app: &tauri::AppHandle) {
+    #[cfg(windows)]
+    if let Some(monitor) = app.get_window("main").and_then(|w| w.primary_monitor().ok().flatten()) {
+        let pos = monitor.position();
+        let size = monitor.size();
+        let area = get_work_area(pos.x, pos.y, size.width, size.height)
+            .unwrap_or((pos.x, pos.y, size.width, size.height));
+        let scale = monitor.scale_factor();
+        let handle = app.clone();
+        if app.run_on_main_thread(move || {
+            if !compact::show(area, scale) {
+                send_notification(&handle);
+            }
+        }).is_ok() {
+            return;
+        }
+    }
+    send_notification(app);
+}
+
+// Even if the native banner fails, the tray still waits for "下一次".
+fn send_notification(app: &tauri::AppHandle) {
+    let identifier = app.config().tauri.bundle.identifier.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Err(err) = tauri::api::notification::Notification::new(&identifier)
+            .title("站立提醒")
+            .body("该站起来活动一下啦。右键托盘图标，选择“下一次”重新计时。")
+            .show()
+        {
+            eprintln!("无法发送站立提醒：{err}");
+        }
+    });
+}
+
 fn close_alerts(app_handle: &tauri::AppHandle) {
+    #[cfg(windows)]
+    let _ = app_handle.run_on_main_thread(compact::hide);
     for (label, window) in app_handle.windows() {
         if label.starts_with("alert_") {
             let _ = window.hide();
@@ -464,12 +521,12 @@ fn close_alerts(app_handle: &tauri::AppHandle) {
 }
 
 #[tauri::command]
-async fn get_next_reminder_time(app_handle: tauri::AppHandle) -> Result<Option<u64>, &'static str> {
+async fn get_reminder_status(app_handle: tauri::AppHandle) -> Result<ReminderStatus, &'static str> {
     let (reply, time) = oneshot::channel();
     app_handle
         .state::<ReminderCommands>()
         .sender
-        .send(ReminderCommand::GetNextTime(reply))
+        .send(ReminderCommand::GetStatus(reply))
         .map_err(|_| REMINDER_UNAVAILABLE)?;
     time.await.map_err(|_| REMINDER_UNAVAILABLE)
 }
@@ -527,7 +584,7 @@ fn main() {
             stop_reminder,
             alert_ready,
             show_settings,
-            get_next_reminder_time
+            get_reminder_status
         ])
         .setup(move |app| {
             #[cfg(windows)]
