@@ -88,6 +88,7 @@ enum ReminderCommand {
     // Tray actions reuse the most recent interval.
     Start { minutes: Option<u64> },
     Stop,
+    NotifyInstead,
     SessionLocked(bool),
     AlertReady(String),
     GetNextTime(oneshot::Sender<Option<u64>>),
@@ -142,16 +143,26 @@ async fn run_reminders(
                     if !notifications && is_locked() != locked {
                         Some(ReminderCommand::SessionLocked(!locked))
                     } else {
-                        if !locked && !active.alert_shown {
+                        if locked {
+                            continue;
+                        }
+                        if active.alert_shown {
+                            if overlays_safe(&app_handle, active.id) {
+                                continue;
+                            }
+                        } else {
                             active.elapsed += 1;
-                            if active.elapsed >= minutes.saturating_mul(60) {
-                                create_alerts(&app_handle, active.id);
+                            if active.elapsed < minutes.saturating_mul(60) {
+                                continue;
+                            }
+                            if create_alerts(&app_handle, active.id) {
                                 active.alert_shown = true;
                                 next_timestamp = None;
                                 update_tray(&app_handle, true, true);
+                                continue;
                             }
                         }
-                        continue;
+                        Some(ReminderCommand::NotifyInstead)
                     }
                 }
             }
@@ -205,19 +216,44 @@ async fn run_reminders(
                 update_tray(&app_handle, false, false);
                 let _ = app_handle.emit_all("reminder-stopped", ());
             }
-            Some(ReminderCommand::AlertReady(label)) => {
-                // A closing WebView may still deliver a readiness message.
-                let is_current_alert = run.as_ref().map_or(false, |active| {
-                    active.alert_shown && label.starts_with(alert_prefix(active.id).as_str())
-                });
-                if is_current_alert {
-                    if let Some(window) = app_handle.get_window(&label) {
-                        let _ = window.show();
-                    }
-                }
-            }
             Some(ReminderCommand::GetNextTime(reply)) => {
                 let _ = reply.send(next_timestamp);
+            }
+            Some(action @ (ReminderCommand::AlertReady(_) | ReminderCommand::NotifyInstead)) => {
+                let Some(active) = run.as_mut() else { continue };
+                if let ReminderCommand::AlertReady(label) = action {
+                    // A closing WebView may still deliver a readiness message.
+                    if !active.alert_shown || !label.starts_with(&alert_prefix(active.id)) {
+                        continue;
+                    }
+                    if let Some(window) = app_handle.get_window(&label) {
+                        if !low_commit_headroom() && click_through(&window) && window.show().is_ok() {
+                            continue;
+                        }
+                    }
+                }
+
+                close_alerts(&app_handle);
+                // A notification has no "next" action. Start a fresh interval
+                // and reject late readiness messages from the closed windows.
+                run_id += 1;
+                active.id = run_id;
+                active.alert_shown = false;
+                active.elapsed = 0;
+                active.tick_at = Instant::now() + TICK_INTERVAL;
+                next_timestamp = Some(now_secs().saturating_add(minutes.saturating_mul(60)));
+                update_tray(&app_handle, true, false);
+                let _ = app_handle.emit_all("reminder-time-changed", ());
+                let identifier = app_handle.config().tauri.bundle.identifier.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    if let Err(err) = tauri::api::notification::Notification::new(&identifier)
+                        .title("站立提醒")
+                        .body("该站起来活动一下啦")
+                        .show()
+                    {
+                        eprintln!("无法发送站立提醒：{err}");
+                    }
+                });
             }
             None => break,
         }
@@ -277,11 +313,105 @@ fn alert_prefix(run_id: u64) -> String {
     format!("alert_{}_", run_id)
 }
 
-fn create_alerts(app_handle: &tauri::AppHandle, run_id: u64) {
+#[cfg(windows)]
+fn low_commit_headroom() -> bool {
+    use windows::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
+    let mut info = PERFORMANCE_INFORMATION::default();
+    let size = std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32;
+    if unsafe { GetPerformanceInfo(&mut info, size) }.is_err() {
+        return true;
+    }
+    below_commit_reserve(info.CommitLimit, info.CommitTotal, info.PageSize)
+}
+
+#[cfg(any(windows, test))]
+fn below_commit_reserve(limit: usize, used: usize, page_size: usize) -> bool {
+    if limit == 0 || page_size == 0 {
+        return true;
+    }
+    // Keep up to 2 GiB free for other processes, capped at 10% on small systems.
+    let reserve = (limit / 10).min(2 * 1024 * 1024 * 1024 / page_size);
+    limit.saturating_sub(used) < reserve
+}
+
+#[cfg(not(windows))]
+fn low_commit_headroom() -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn click_through(window: &tauri::Window) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongW, GWL_EXSTYLE};
+    // Tauri queues the style change. Check the actual HWND before showing it.
+    let Ok(handle) = window.hwnd() else { return false };
+    let style = unsafe { GetWindowLongW(HWND(handle.0), GWL_EXSTYLE) } as u32;
+    has_click_through_styles(style)
+}
+
+#[cfg(windows)]
+fn has_click_through_styles(style: u32) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{WS_EX_LAYERED, WS_EX_TRANSPARENT};
+    let required = WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0;
+    style & required == required
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reserve_is_capped_and_handles_exhaustion() {
+        let gib = 1024 * 1024 * 1024 / 4096;
+        assert!(!below_commit_reserve(45 * gib, 43 * gib, 4096));
+        assert!(below_commit_reserve(45 * gib, 43 * gib + 1, 4096));
+        assert!(!below_commit_reserve(8 * gib, 7 * gib, 4096));
+        assert!(below_commit_reserve(8 * gib, 9 * gib, 4096));
+        assert!(below_commit_reserve(0, 0, 0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn require_both_click_through_flags() {
+        use windows::Win32::UI::WindowsAndMessaging::{WS_EX_LAYERED, WS_EX_TRANSPARENT};
+        assert!(!has_click_through_styles(0));
+        assert!(!has_click_through_styles(WS_EX_LAYERED.0));
+        assert!(!has_click_through_styles(WS_EX_TRANSPARENT.0));
+        assert!(has_click_through_styles(WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0));
+    }
+}
+
+#[cfg(not(windows))]
+fn click_through(_: &tauri::Window) -> bool {
+    true
+}
+
+fn overlays_safe(app: &tauri::AppHandle, run_id: u64) -> bool {
+    if low_commit_headroom() {
+        return false;
+    }
     let prefix = alert_prefix(run_id);
+    let mut found = false;
+    for (label, window) in app.windows() {
+        if label.starts_with(&prefix) {
+            if !click_through(&window) {
+                return false;
+            }
+            found = true;
+        }
+    }
+    found
+}
+
+fn create_alerts(app_handle: &tauri::AppHandle, run_id: u64) -> bool {
+    let prefix = alert_prefix(run_id);
+    let mut created = false;
     if let Some(main_window) = app_handle.get_window("main") {
         if let Ok(monitors) = main_window.available_monitors() {
             for (idx, monitor) in monitors.iter().enumerate() {
+                if low_commit_headroom() {
+                    return false;
+                }
                 let label = format!("{}{}", prefix, idx);
                 let pos = monitor.position();
                 let size = monitor.size();
@@ -292,27 +422,36 @@ fn create_alerts(app_handle: &tauri::AppHandle, run_id: u64) {
                     (pos.x as i32, pos.y as i32, size.width, size.height)
                 };
 
-                if let Ok(window) = WindowBuilder::new(
+                // Monitor bounds are physical pixels. Avoid allocating a scaled-up
+                // WebView surface on high-DPI displays.
+                let scale = monitor.scale_factor();
+                let Ok(window) = WindowBuilder::new(
                     app_handle,
                     label,
                     WindowUrl::App("alert.html".into()),
                 )
                 .title("Alert")
-                .position(x as f64, y as f64)
-                .inner_size(w as f64, h as f64)
+                .position(x as f64 / scale, y as f64 / scale)
+                .inner_size(w as f64 / scale, h as f64 / scale)
+                .focused(false)
                 .decorations(false)
                 .transparent(true)
                 .always_on_top(true)
                 .skip_taskbar(true)
                 .visible(false)
                 .build()
+                else { return false };
+                if window.set_ignore_cursor_events(true).is_err()
+                    || window.set_position(tauri::PhysicalPosition::new(x, y)).is_err()
+                    || window.set_size(tauri::PhysicalSize::new(w, h)).is_err()
                 {
-                    // Make it click-through
-                    let _ = window.set_ignore_cursor_events(true);
+                    return false;
                 }
+                created = true;
             }
         }
     }
+    created
 }
 
 fn close_alerts(app_handle: &tauri::AppHandle) {

@@ -20,6 +20,7 @@ tokio = { version = "1.28", features = ["full", "time"] }
 windows = { version = "0.52", features = [
     "Win32_System_StationsAndDesktops",
     "Win32_System_RemoteDesktop",
+    "Win32_System_ProcessStatus",
     "Win32_UI_Shell",
     "Win32_System_SystemServices",
     "Win32_Foundation",
